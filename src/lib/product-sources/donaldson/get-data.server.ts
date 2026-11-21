@@ -3,7 +3,6 @@ import type { GetNextProducts, GetProducts } from '../types';
 import type ResponseSchema from './response-schema';
 import type { DonaldsonAttributeBody, DonaldsonAttributeResponse } from './response-schema';
 import axios from '#lib/product-sources/axios.server.js';
-import { env } from 'cloudflare:workers';
 import { headers } from '#lib/product-sources/constants.js';
 import { getJsonToProducts } from '#lib/product-sources/get-json-to-products-data.server.js';
 import { catalogHttpsUrl } from '#lib/safe-catalog-url.js';
@@ -18,6 +17,13 @@ const PAGE_CAP = 20;
 const ATTR_CONCURRENCY = 6;
 const MILLIMETERS = /^(\d+(?:[.,]\d+)?)\s*mm\b/i;
 const METERS = /^(\d+(?:[.,]\d+)?)\s*m\b/i;
+
+// A Worker GET of /store/en-it/ is a 302 to /store/en-us/. follow-redirects throws on
+// that hop because the native response has no req. The fetch adapter follows it.
+const fetchTransport = {
+	adapter: 'fetch' as const,
+	fetchOptions: { cache: 'no-store' as const }
+};
 
 const searchHeaders = {
 	...headers,
@@ -180,6 +186,7 @@ function cookieHeader(jar: CookieJar, url: string): string | undefined {
 async function openAttributeSession(): Promise<string | undefined> {
 	const jar = new CookieJar();
 	const response = await axios.get(SESSION_URL, {
+		...fetchTransport,
 		headers: {
 			...headers,
 			Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
@@ -201,6 +208,7 @@ async function fetchAttributes(
 	serviceToken: string
 ): Promise<DonaldsonAttributeBody | undefined> {
 	const response: AxiosResponse<DonaldsonAttributeResponse> = await axios.get(ATTR_URL, {
+		...fetchTransport,
 		params: {
 			id: key.id,
 			fpp: key.fpp,
@@ -216,13 +224,23 @@ async function fetchAttributes(
 	return response.status >= 400 ? undefined : response.data?.productAttributesResponse;
 }
 
+async function readServiceToken(): Promise<string | undefined> {
+	try {
+		const { env } = await import('cloudflare:workers');
+		const serviceToken = env.DONALDSON_SERVICE_TOKEN?.trim();
+		if (!serviceToken) console.error('donaldson DONALDSON_SERVICE_TOKEN is unset');
+		return serviceToken || undefined;
+	} catch {
+		// Off the Worker this module is absent. Skip attributes, same as a missing token.
+		console.error('donaldson DONALDSON_SERVICE_TOKEN is unset');
+		return undefined;
+	}
+}
+
 async function addAttributes(detailByProduct: Map<Product, DetailKey>): Promise<void> {
 	if (detailByProduct.size === 0) return;
-	const serviceToken = env.DONALDSON_SERVICE_TOKEN?.trim();
-	if (!serviceToken) {
-		console.error('donaldson DONALDSON_SERVICE_TOKEN is unset');
-		return;
-	}
+	const serviceToken = await readServiceToken();
+	if (!serviceToken) return;
 	let cookie: string | undefined;
 	try {
 		cookie = await openAttributeSession();
@@ -276,6 +294,7 @@ export const getProducts: GetProducts = async (code, maxItems, config, page: num
 		const productsData = await getJsonToProducts<ResponseSchema>(
 			'donaldson',
 			{
+				...fetchTransport,
 				method: 'GET',
 				url: SEARCH_URL,
 				params: {
@@ -316,7 +335,8 @@ export const getProducts: GetProducts = async (code, maxItems, config, page: num
 							(responseData.contents[0].MainContent[0].customerPartsPerPage ?? NaN)
 					),
 				pagination: (responseData) => responseData.contents[0].MainContent[0].customerPartsPerPage,
-				totalItems: (responseData) => Number(responseData.contents[0].MainContent[0].competitorPartsCount)
+				totalItems: (responseData) =>
+					Number(responseData.contents[0].MainContent[0].competitorPartsCount)
 			},
 			config,
 			page

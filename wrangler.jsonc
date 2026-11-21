@@ -4,6 +4,9 @@
 	"preview_urls": false,
 	"compatibility_date": "2026-09-21",
 	"compatibility_flags": ["nodejs_als"],
+	"browser": {
+		"binding": "BROWSER"
+	},
 	"assets": {
 		"binding": "ASSETS",
 		"directory": ".svelte-kit/cloudflare"

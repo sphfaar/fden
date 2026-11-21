@@ -7,7 +7,8 @@ import { headers } from '#lib/product-sources/constants.js';
 import { catalogHttpsUrl } from '#lib/safe-catalog-url.js';
 
 const CATALOG_ORIGIN = 'https://www.fleetguard.com';
-const APEX_URL = `${CATALOG_ORIGIN}/webruntime/api/apex/execute?asGuest=true&htmlEncode=false&language=en-US`;
+const APEX_PATH = '/webruntime/api/apex/execute?asGuest=true&htmlEncode=false&language=en-US';
+const APEX_URL = `${CATALOG_ORIGIN}${APEX_PATH}`;
 const SEARCH_CLASS = 'GlobalSearchController';
 const SPEC_CLASS = 'Saltbox_ProductDetailPageController';
 // getProductImages issues one SOQL query per row and fails at 101.
@@ -42,10 +43,150 @@ function apexBody(classname: string, method: string, parameters: object) {
 	};
 }
 
-// www.fleetguard.com is on Cloudflare. A Worker subrequest is handed to that zone as HTTP,
-// Salesforce answers 301 to the same https URL, and following it loops. Axios uses Node's
-// redirect client, whose response has no `.req` on workerd, so the first hop throws
-// ERR_FR_REDIRECTION_FAILURE. fetch with redirect manual keeps the 301 instead of throwing.
+// Worker fetch to this Cloudflare zone is a 301 to the same URL. A Browser Run page on
+// the catalog origin can POST the apex calls in one session.
+class SameUrlRedirect extends Error {}
+
+type BrowserBundle = {
+	listedStatus: number;
+	listedText: string;
+	detailsStatus: number;
+	detailsText: string;
+	specs: { id: string; status: number; text: string }[];
+};
+
+function browserSearchScript(code: string, page: number, pageSize: number): string {
+	const input = JSON.stringify({
+		code,
+		page,
+		pageSize,
+		path: APEX_PATH,
+		origin: CATALOG_ORIGIN
+	});
+	return `async ({ page }) => {
+		const input = ${input};
+		await page.goto(input.origin + '/', { waitUntil: 'domcontentloaded', timeout: 25000 });
+		return await page.evaluate(async (input) => {
+			const post = async (payload) => {
+				const response = await fetch(input.path, {
+					method: 'POST',
+					headers: { Accept: 'application/json', 'Content-Type': 'application/json' },
+					body: JSON.stringify(payload)
+				});
+				return { status: response.status, text: await response.text() };
+			};
+			const listed = await post({
+				namespace: '',
+				classname: 'GlobalSearchController',
+				method: 'fetchProductsFromParts',
+				isContinuation: false,
+				params: { searchTerm: input.code },
+				cacheable: false
+			});
+			let ids = [];
+			try {
+				const body = JSON.parse(listed.text);
+				let raw = body.returnValue;
+				if (typeof raw === 'string') raw = JSON.parse(raw);
+				ids = (raw.products || []).map((item) => item.Id).filter((id) => typeof id === 'string' && id);
+			} catch (error) {
+				ids = [];
+			}
+			const details = ids.length
+				? await post({
+						namespace: '',
+						classname: 'GlobalSearchController',
+						method: 'getProductDetailsFromParts',
+						isContinuation: false,
+						params: {
+							ids,
+							searchTerm: input.code,
+							pageNumber: input.page,
+							pageSize: input.pageSize
+						},
+						cacheable: false
+					})
+				: { status: listed.status, text: '' };
+			const productIds = [];
+			if (details.text) {
+				try {
+					const body = JSON.parse(details.text);
+					const items = (body.returnValue && body.returnValue.items) || [];
+					for (const item of items) {
+						const id = item.productDetailsWrapper && item.productDetailsWrapper.productId;
+						if (typeof id === 'string' && id && !productIds.includes(id)) productIds.push(id);
+					}
+				} catch (error) {
+					/* specs stay empty when the details body is not JSON */
+				}
+			}
+			const specs = [];
+			for (const id of productIds) {
+				const spec = await post({
+					namespace: '',
+					classname: 'Saltbox_ProductDetailPageController',
+					method: 'retrieveProductSpecifications',
+					isContinuation: false,
+					params: { productId: id, language: 'en-US' },
+					cacheable: false
+				});
+				specs.push({ id, status: spec.status, text: spec.text });
+			}
+			return {
+				listedStatus: listed.status,
+				listedText: listed.text,
+				detailsStatus: details.status,
+				detailsText: details.text,
+				specs
+			};
+		}, input);
+	}`;
+}
+
+async function browserBundle(code: string, page: number, pageSize: number): Promise<BrowserBundle> {
+	const { env } = await import('cloudflare:workers');
+	const browser = (
+		env as {
+			BROWSER?: {
+				script: (code: string, options?: object) => Promise<Response>;
+				closeSession: (sessionId: string) => Promise<unknown>;
+			};
+		}
+	).BROWSER;
+	if (!browser) throw new Error('Fleetguard browser binding missing');
+	const response = await browser.script(browserSearchScript(code, page, pageSize), {
+		library: 'playwright',
+		timeout: 55_000,
+		keepAlive: 10_000
+	});
+	const sessionId = response.headers.get('cf-browser-session-id');
+	try {
+		const parsed = (await response.json()) as {
+			success?: boolean;
+			result?: BrowserBundle;
+			error?: string;
+		};
+		if (!response.ok || !parsed.success || !parsed.result) {
+			const retryAfter = response.headers.get('retry-after');
+			throw new Error(
+				parsed.error ||
+					`Fleetguard browser ${response.status} retry=${retryAfter ?? ''} ${JSON.stringify(parsed)}`
+			);
+		}
+		return parsed.result;
+	} finally {
+		if (sessionId) {
+			try {
+				await browser.closeSession(sessionId);
+			} catch (error) {
+				console.error('Fleetguard browser close', error);
+			}
+		}
+	}
+}
+
+// fetch hits the catalog directly. A Worker subrequest to this zone is a 301 to the same
+// URL; that response is not followed.
 async function catalogPost<T>(body: object): Promise<{ status: number; data: T | undefined }> {
 	let url = APEX_URL;
 	const payload = JSON.stringify(body);
@@ -69,14 +210,7 @@ async function catalogPost<T>(body: object): Promise<{ status: number; data: T |
 			} catch {
 				next = undefined;
 			}
-			if (!next || next.href === new URL(url).href) {
-				console.error(
-					'Fleetguard redirect loop',
-					url,
-					'Worker subrequests to this zone are redirected to the same URL'
-				);
-				return { status: 502, data: undefined };
-			}
+			if (!next || next.href === new URL(url).href) throw new SameUrlRedirect();
 			url = next.href;
 			continue;
 		}
@@ -270,6 +404,81 @@ function toProduct(row: FleetguardItem, productsById: Map<string, Product[]>): P
 	return product;
 }
 
+function parseJson<T>(text: string): T | undefined {
+	if (!text) return undefined;
+	try {
+		return JSON.parse(text) as T;
+	} catch {
+		return undefined;
+	}
+}
+
+function emptyProducts(status: number): ProductsData {
+	return {
+		meta: { status, currentItemsDisplayed: 0, page: 0 },
+		products: []
+	};
+}
+
+async function browserProducts(
+	code: string,
+	pageSize: number,
+	safePage: number,
+	started: number | undefined
+): Promise<ProductsData> {
+	let bundle: BrowserBundle;
+	try {
+		bundle = await browserBundle(code, safePage, pageSize);
+	} catch (error) {
+		console.error('Fleetguard browser', error);
+		return emptyProducts(502);
+	}
+	const listed = parseJson<FleetguardPartsResponse>(bundle.listedText);
+	if (!listed || bundle.listedStatus >= 400) return emptyProducts(bundle.listedStatus || 502);
+	const ids = partIds(listed);
+	if (ids.length === 0) {
+		const elapsed = started === undefined ? undefined : Date.now() - started;
+		return {
+			meta: {
+				status: bundle.listedStatus,
+				currentItemsDisplayed: 0,
+				totalItems: 0,
+				page: safePage,
+				pages: 0,
+				maxItemsPagination: pageSize,
+				performanceTimings: elapsed === undefined ? undefined : { proxyToSource: elapsed }
+			},
+			products: []
+		};
+	}
+	const details = parseJson<FleetguardSchema>(bundle.detailsText);
+	if (!details || bundle.detailsStatus >= 400) return emptyProducts(bundle.detailsStatus || 502);
+	const productsById = new Map<string, Product[]>();
+	const products = (details.returnValue?.items ?? []).map((row) => toProduct(row, productsById));
+	for (const spec of bundle.specs) {
+		if (spec.status >= 400) continue;
+		const body = parseJson<FleetguardSpecResponse>(spec.text);
+		if (!body) continue;
+		const rows = specRows(body.returnValue);
+		const matched = productsById.get(spec.id) ?? [];
+		for (const product of matched) applySpecs(product, rows);
+	}
+	const totalRecords = details.returnValue?.totalRecords ?? 0;
+	const elapsed = started === undefined ? undefined : Date.now() - started;
+	return {
+		meta: {
+			status: bundle.detailsStatus,
+			currentItemsDisplayed: products.length,
+			totalItems: details.returnValue?.totalRecords,
+			page: safePage,
+			pages: Math.ceil(totalRecords / pageSize),
+			maxItemsPagination: pageSize,
+			performanceTimings: elapsed === undefined ? undefined : { proxyToSource: elapsed }
+		},
+		products
+	};
+}
+
 export const getProducts: GetProducts = async (code, maxItems, config, page = 1) => {
 	const pageSize = Math.max(1, Math.min(maxItems, PAGE_CAP));
 	const safePage = page > 0 ? page : 1;
@@ -347,6 +556,7 @@ export const getProducts: GetProducts = async (code, maxItems, config, page = 1)
 		if (productsData.meta.status < 400) await addSpecifications(productsById);
 		return productsData;
 	} catch (error) {
+		if (error instanceof SameUrlRedirect) return browserProducts(code, pageSize, safePage, started);
 		console.error('Fleetguard error', error);
 		return {
 			meta: {

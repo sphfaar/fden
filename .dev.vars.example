@@ -1,7 +1,16 @@
 # Copy to .dev.vars. Do not commit .dev.vars.
-# `bun run dev` and `bun run preview` read this file through the Workers platform proxy.
-# `bun run dev` still skips the Turnstile gate. Production does not upload this file:
-# set each name with `bunx wrangler secret put`, then `bun run deploy`.
+# `bun run dev` and `bun run preview` read this file for the secrets declared in cloudflare.config.ts.
+# `bun run dev` still skips the Turnstile gate. Production does not upload this file.
+# bindings.secret() is required. The next deploy fails until every declared name already
+# exists on the Worker: TURNSTILE_SITE_KEY, TURNSTILE_SECRET_KEY, PARKER_API_KEY,
+# BALDWIN_SUBSCRIPTION_KEY, and DONALDSON_SERVICE_TOKEN.
+# Upload all five, with real values, in the deploy itself:
+#   bun run deploy -- --secrets-file <path>
+# Do not point that file at this example, and do not leave an unescaped `$`.
+# Do not run `bun run deploy` again afterwards; that second deploy drops the file.
+# One name: cf workers secrets update <NAME> --worker w-cliffpanicmaidassaultsmokepropaterfieldclosuretrap
+# (pass the value with --text; do not commit it)
+# Optional fallback: bunx wrangler secret put <NAME> --name w-cliffpanicmaidassaultsmokepropaterfieldclosuretrap
 #
 # Site key: Cloudflare dashboard → Turnstile → your widget → Site key.
 # Secret key: the same widget → Secret key.

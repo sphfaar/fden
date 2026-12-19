@@ -3,8 +3,8 @@
 	"compilerOptions": {
 		"sourceMap": true,
 		"strict": true,
-		"types": ["./src/worker-configuration.d.ts", "$app/types"]
+		"types": ["$app/types"]
 	},
-	"include": ["src", "test", "*"],
+	"include": ["src", "test", "*", "cloudflare.config.ts", ".cloudflare/types"],
 	"exclude": ["src/service-worker"]
 }

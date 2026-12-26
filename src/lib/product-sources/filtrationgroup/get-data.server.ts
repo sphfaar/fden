@@ -79,7 +79,7 @@ function blockText(element: Element | null | undefined): string | undefined {
 function cellText(row: Element, labels: readonly string[]): string {
 	const wanted = new Set(labels);
 	for (const cell of row.querySelectorAll('[data-th]')) {
-		const label = cell.dataset.th;
+		const label = cell.getAttribute('data-th');
 		if (!label || !wanted.has(label)) continue;
 		const value = plain(cell);
 		if (value) return value;
@@ -352,7 +352,8 @@ export const getProducts: GetProducts = async (code: string, maxItems, config) =
 						if (thumbnail) product.thumbnails = [thumbnail];
 						const productId = row
 							.querySelector('a.competitor_product_info')
-							?.dataset.productId?.trim();
+							?.getAttribute('data-product-id')
+							?.trim();
 						const sku = /^\d+$/.test(fgArticle) ? fgArticle : undefined;
 						if (productId) {
 							const group = productsById.get(productId) ?? [];

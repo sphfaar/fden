@@ -15,6 +15,7 @@ describe('donaldson', () => {
 		expect(first.source_reference_code.length).toBeGreaterThan(0);
 
 		const page2 = await getNextProducts('1111', 4, undefined, 1);
+		if (page2 === undefined) throw new Error('getNextProducts returned undefined');
 		expect(page2.meta.status).toBe(200);
 		expect(page2.meta.page).toBe(2);
 		expect(page2.products.length).toBeGreaterThan(0);

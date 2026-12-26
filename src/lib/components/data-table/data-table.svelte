@@ -511,7 +511,7 @@
 {/snippet}
 
 {#snippet detailsCell({ href }: { href?: string })}
-	{const safeHref = catalogHttpsUrl(href)}
+	{const safeHref = $derived(catalogHttpsUrl(href))}
 	{#if safeHref}
 		<!-- eslint-disable svelte/no-navigation-without-resolve -->
 		<a href={safeHref} target="_blank" rel="noopener noreferrer">🔗</a>
